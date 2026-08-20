@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">ok.ru</domain>
+        <domain includeSubdomains="true">odnoklassniki.ru</domain>
+        <domain includeSubdomains="true">okcdn.ru</domain>
+        <domain includeSubdomains="true">mycdn.me</domain>
+        <domain includeSubdomains="true">vkcdn.ru</domain>
+    </domain-config>
+</network-security-config>

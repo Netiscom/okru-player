@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OkRu Player</string>
+    <string name="movie_title">Cálculo Mortal (2002)</string>
+    <string name="movie_original_title">Murder by Numbers</string>
+    <string name="movie_description">Una_detectiva persigue a un par de asesinos en serie adolescentes de clase alta que juegan un juego mortal inspirado en el ajedrez.</string>
+    <string name="play">Reproducir</string>
+    <string name="pause">Pausa</string>
+    <string name="loading">Cargando video…</string>
+    <string name="error_loading">Error al cargar el video</string>
+    <string name="back">Volver</string>
+</resources>
