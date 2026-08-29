@@ -20,3 +20,6 @@ captures/
 # SO
 .DS_Store
 Thumbs.db
+
+# Carpeta de referencia de terceros (APK + código descompilado de la app oficial)
+OK player mobil/

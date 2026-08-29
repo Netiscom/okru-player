@@ -1,5 +1,6 @@
 package com.okru.player.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -44,12 +45,14 @@ import androidx.compose.ui.unit.sp
 import com.okru.player.data.OkRuExtractor
 import com.okru.player.data.VideoMetadata
 import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 
 @Composable
-fun HomeScreen(
-    onPlay: (metadata: VideoMetadata, videoId: String) -> Unit
+fun DetailScreen(
+    videoId: String,
+    onPlay: (metadata: VideoMetadata, videoId: String) -> Unit,
+    onBack: () -> Unit
 ) {
-    val VIDEO_ID = "7616005212807"
     var metadata by remember { mutableStateOf<VideoMetadata?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -57,13 +60,18 @@ fun HomeScreen(
 
     val focusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) {
+    BackHandler { onBack() }
+
+    LaunchedEffect(videoId) {
+        isLoading = true
+        error = null
+        metadata = null
         try {
             val extractor = OkRuExtractor()
-            metadata = extractor.extract(VIDEO_ID)
-            isLoading = false
+            metadata = extractor.extract(videoId)
         } catch (e: Exception) {
             error = e.message ?: "Error desconocido"
+        } finally {
             isLoading = false
         }
     }
@@ -105,18 +113,22 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Cálculo Mortal",
+                text = metadata?.movie?.title ?: if (isLoading) "Cargando…" else "Video",
                 color = Color.White,
-                fontSize = 56.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 48.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2
             )
 
-            Text(
-                text = "Murder by Numbers (2002)",
-                color = Color(0xFFBBBBBB),
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Light
-            )
+            if (metadata?.movie?.duration != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Duración: " + formatDuration(metadata!!.movie!!.duration!!),
+                    color = Color(0xFFBBBBBB),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Light
+                )
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -140,17 +152,13 @@ fun HomeScreen(
                     color = Color(0xFFCF6679),
                     fontSize = 16.sp
                 )
-            } else {
+                Spacer(modifier = Modifier.height(16.dp))
                 Text(
-                    text = metadata?.movie?.title ?: "Cálculo Mortal 2002",
-                    color = Color(0xFFDDDDDD),
-                    fontSize = 16.sp,
-                    lineHeight = 24.sp,
-                    modifier = Modifier.width(600.dp)
+                    text = "Presiona Back para volver",
+                    color = Color(0xFF666666),
+                    fontSize = 12.sp
                 )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
+            } else {
                 val qualityText = metadata?.let { m ->
                     val qualities = m.qualityLabels.map { it.first }
                     if (qualities.isNotEmpty()) "Calidades: ${qualities.joinToString(", ")}" else ""
@@ -178,11 +186,11 @@ fun HomeScreen(
                             if (keyEvent.type == KeyEventType.KeyUp &&
                                 (keyEvent.key == Key.Enter || keyEvent.key == Key.DirectionCenter)
                             ) {
-                            metadata?.let { m ->
-                                if (m.bestVideoUrl != null) {
-                                    onPlay(m, VIDEO_ID)
+                                metadata?.let { m ->
+                                    if (m.bestVideoUrl != null) {
+                                        onPlay(m, videoId)
+                                    }
                                 }
-                            }
                                 true
                             } else false
                         }
@@ -216,10 +224,16 @@ fun HomeScreen(
                 .padding(24.dp)
         ) {
             Text(
-                text = "D-pad: Select  •  Back: Exit",
+                text = "Select: Reproducir  •  Back: Volver",
                 color = Color(0xFF555555),
                 fontSize = 12.sp
             )
         }
     }
+}
+
+private fun formatDuration(totalSeconds: Int): String {
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    return if (hours > 0) "${hours}h ${minutes}m" else "${minutes} min"
 }

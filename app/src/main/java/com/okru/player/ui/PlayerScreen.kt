@@ -1,5 +1,7 @@
 package com.okru.player.ui
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -65,12 +67,16 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.okru.player.data.OkRuExtractor
 import com.okru.player.data.VideoMetadata
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
+
+private const val MAX_ERROR_RETRIES = 2
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -82,14 +88,22 @@ fun PlayerScreen(
     val context = LocalContext.current
 
     val qualities = remember(metadata) { metadata.qualityLabels }
-    val initialUrl = metadata.bestVideoUrl ?: ""
+    // "Auto" reproduce el HLS adaptativo (un manifest con todos los bitrates, como la app
+    // oficial de OK Video); el resto son los MP4 directos extraídos de la página embed.
+    val qualityOptions = remember(metadata) { listOf("Auto") + qualities.map { it.first } }
     val title = metadata.movie?.title ?: "Video"
 
-    var selectedUrl by remember { mutableStateOf(initialUrl) }
-    var selectedIsHls by remember { mutableStateOf(metadata.isHls) }
-    var currentQualityIndex by remember {
-        mutableStateOf(qualities.indexOfFirst { it.second == initialUrl }.coerceAtLeast(0))
+    // Preferencias para reanudar la reproducción por video (patrón de la app oficial).
+    val prefs = remember {
+        context.getSharedPreferences("okru_player", Context.MODE_PRIVATE)
     }
+    val savedPosition = remember(videoId) { prefs.getLong("pos_$videoId", 0L) }
+
+    var selectedQualityIndex by remember { mutableIntStateOf(0) } // 0 = "Auto"
+    var selectedUrl by remember {
+        mutableStateOf(if (selectedQualityIndex == 0) metadata.autoUrl ?: "" else metadata.bestVideoUrl ?: "")
+    }
+    var selectedIsHls by remember { mutableStateOf(selectedQualityIndex == 0 && metadata.autoIsHls) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var position by remember { mutableLongStateOf(0L) }
@@ -100,6 +114,9 @@ fun PlayerScreen(
     var focusedButton by remember { mutableStateOf<String?>("play") }
     var controlsResetKey by remember { mutableIntStateOf(0) }
     var errorRetryCount by remember { mutableIntStateOf(0) }
+    var resumedOnce by remember { mutableStateOf(false) }
+    var triedMp4Fallback by remember { mutableStateOf(false) }
+    var retryToken by remember { mutableIntStateOf(0) }
 
     val focusRequester = remember { FocusRequester() }
     val buttonOrder = listOf("rewind", "play", "forward", "quality")
@@ -117,8 +134,26 @@ fun PlayerScreen(
         .setConnectTimeoutMs(15000)
         .setReadTimeoutMs(15000)
 
+    // Parámetros de buffer tomados de la app oficial de OK Video (AdaptiveTrackSelection
+    // con 15s/25s/25s): mantiene un buffer sano para que el HLS no rebufferee y adapte
+    // la calidad automáticamente según el ancho de banda.
+    val trackSelector = remember {
+        DefaultTrackSelector(
+            context,
+            AdaptiveTrackSelection.Factory(
+                /* maxDurationForQualityDecreaseMs = */ 20_000,
+                /* maxDurationToRetainAfterDiscardMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 15_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 25_000,
+                /* minDurationToRetainAfterDiscardMs = */ 25_000,
+                /* bandwidthFraction = */ 1.0f
+            )
+        )
+    }
+
     val player = remember {
         ExoPlayer.Builder(context)
+            .setTrackSelector(trackSelector)
             .build()
             .apply {
                 addListener(object : Player.Listener {
@@ -129,9 +164,28 @@ fun PlayerScreen(
                                 isLoading = false
                                 duration = this@apply.duration
                                 errorRetryCount = 0
+                                // Reanudar la posición guardada solo en la primera carga
+                                // (los cambios de calidad conservan la posición por sí solos).
+                                if (!resumedOnce) {
+                                    resumedOnce = true
+                                    var resume = savedPosition
+                                    val knownDur = this@apply.duration
+                                    if (knownDur > 0 && !shouldKeepPosition(resume, knownDur)) {
+                                        resume = 0L
+                                    }
+                                    if (resume > 0) {
+                                        Log.d("PlayerScreen", "Reanudando en ${resume}ms")
+                                        this@apply.seekTo(resume)
+                                    }
+                                }
                             }
                             Player.STATE_ENDED -> {
                                 isPlaying = false
+                                // Terminado: olvidar la posición guardada y marcar el vídeo como visto
+                                prefs.edit()
+                                    .remove("pos_$videoId")
+                                    .putBoolean("watched_$videoId", true)
+                                    .apply()
                             }
                             Player.STATE_BUFFERING -> {
                                 isLoading = true
@@ -147,38 +201,41 @@ fun PlayerScreen(
                     override fun onPlayerError(error: PlaybackException) {
                         Log.e("PlayerScreen", "Player error: ${error.message}", error)
                         isLoading = false
-                        // ok.ru's CDN is flaky: retry with a fresh extraction (which may
-                        // point to a different CDN host) before giving up
-                        if (errorRetryCount < 2) {
+                        // Escalada de recuperación (patrón de la app oficial):
+                        // HLS -> MP4 directo -> re-extracción -> mensaje amigable
+                        if (errorRetryCount < MAX_ERROR_RETRIES) {
                             errorRetryCount++
                             val attempt = errorRetryCount
                             coroutineScope.launch {
                                 hasError = null
                                 isLoading = true
                                 delay(2000L * attempt)
-                                try {
-                                    val fresh = extractor.extract(videoId)
-                                    val newUrl = fresh.bestVideoUrl
-                                    if (newUrl != null && newUrl != selectedUrl) {
-                                        Log.d("PlayerScreen", "Retry ${attempt}: new URL from re-extraction")
-                                        selectedUrl = newUrl
-                                        selectedIsHls = fresh.isHls
-                                        hasError = null
-                                    } else {
-                                        Log.d("PlayerScreen", "Retry ${attempt}: reloading same URL")
-                                        hasError = null
-                                        this@apply.prepare()
-                                        this@apply.playWhenReady = true
+                                val mp4 = metadata.bestVideoUrl
+                                if (selectedIsHls && !triedMp4Fallback && mp4 != null && mp4 != selectedUrl) {
+                                    Log.d("PlayerScreen", "Retry ${attempt}: HLS falló, cambio a MP4 directo")
+                                    triedMp4Fallback = true
+                                    selectedUrl = mp4
+                                    selectedIsHls = false
+                                } else {
+                                    try {
+                                        val fresh = extractor.extract(videoId)
+                                        val newUrl = fresh.bestVideoUrl
+                                        if (newUrl != null && newUrl != selectedUrl) {
+                                            Log.d("PlayerScreen", "Retry ${attempt}: nueva URL por re-extracción")
+                                            selectedUrl = newUrl
+                                            selectedIsHls = false
+                                        } else {
+                                            Log.d("PlayerScreen", "Retry ${attempt}: recargando la misma URL")
+                                            retryToken++
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e("PlayerScreen", "Retry ${attempt}: re-extracción falló", e)
+                                        retryToken++
                                     }
-                                } catch (e: Exception) {
-                                    Log.e("PlayerScreen", "Retry ${attempt}: re-extraction failed", e)
-                                    hasError = null
-                                    this@apply.prepare()
-                                    this@apply.playWhenReady = true
                                 }
                             }
                         } else {
-                            hasError = error.message ?: "Error de reproducción"
+                            hasError = friendlyErrorMessage(error)
                         }
                     }
                 })
@@ -196,7 +253,7 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(selectedUrl) {
+    LaunchedEffect(selectedUrl, retryToken) {
         try {
             Log.d("PlayerScreen", "Playing URL: $selectedUrl (isHls=$selectedIsHls)")
             val mediaSource: MediaSource = if (selectedIsHls) {
@@ -219,8 +276,11 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(isPlaying) {
+        var tick = 0
         while (isPlaying) {
             position = player.currentPosition
+            // Guardar posición periódicamente (~cada 15s) por si la TV se apaga
+            if (++tick % 60 == 0) savePosition(prefs, player, videoId)
             delay(250)
         }
     }
@@ -254,13 +314,23 @@ fun PlayerScreen(
     }
 
     fun cycleQuality() {
-        if (qualities.isEmpty()) return
-        val next = (currentQualityIndex + 1) % qualities.size
-        currentQualityIndex = next
-        val (_, url) = qualities[next]
-        selectedUrl = url
-        selectedIsHls = false
+        if (qualityOptions.isEmpty()) return
+        val next = (selectedQualityIndex + 1) % qualityOptions.size
+        selectedQualityIndex = next
+        val label = qualityOptions[next]
+        if (label == "Auto") {
+            selectedUrl = metadata.autoUrl ?: ""
+            selectedIsHls = metadata.autoIsHls
+        } else {
+            val url = qualities.getOrNull(next - 1)?.second
+            if (url != null) {
+                selectedUrl = url
+                selectedIsHls = false
+            }
+        }
         hasError = null
+        errorRetryCount = 0
+        triedMp4Fallback = false
         controlsResetKey++
     }
 
@@ -288,6 +358,7 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            savePosition(prefs, player, videoId)
             player.release()
         }
     }
@@ -306,12 +377,20 @@ fun PlayerScreen(
                                 showControls = false
                                 focusedButton = null
                             } else {
+                                savePosition(prefs, player, videoId)
                                 onBack()
                             }
                             true
                         }
                         Key.DirectionCenter, Key.Enter -> {
-                            if (!showControls) {
+                            if (hasError != null) {
+                                // Reintento manual desde la pantalla de error
+                                hasError = null
+                                isLoading = true
+                                errorRetryCount = 0
+                                triedMp4Fallback = false
+                                retryToken++
+                            } else if (!showControls) {
                                 revealControls()
                             } else {
                                 activateFocusedButton()
@@ -365,7 +444,7 @@ fun PlayerScreen(
                             .align(Alignment.TopStart)
                             .padding(24.dp)
                     ) {
-                        val qualityLabel = qualities.getOrNull(currentQualityIndex)?.first
+                        val qualityLabel = qualityOptions.getOrNull(selectedQualityIndex)
                         Text(
                             text = title,
                             color = Color.White,
@@ -495,7 +574,7 @@ fun PlayerScreen(
                             )
                             Spacer(modifier = Modifier.height(24.dp))
                             Text(
-                                text = "Presiona Back para volver",
+                                text = "Presiona OK para reintentar • Back para volver",
                                 color = Color(0xFF666666),
                                 fontSize = 12.sp
                             )
@@ -563,6 +642,45 @@ private fun ControlButton(
             modifier = Modifier.size(iconSize)
         )
     }
+}
+
+/** Traduce los códigos de error de ExoPlayer a mensajes entendibles (patrón de la app oficial). */
+private fun friendlyErrorMessage(error: PlaybackException): String = when (error.errorCode) {
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Sin conexión a internet. Revisa tu red."
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> "El video ya no está disponible (posiblemente fue eliminado)."
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "Formato de video no soportado."
+    PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED,
+    PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED,
+    PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR,
+    PlaybackException.ERROR_CODE_DRM_UNSPECIFIED -> "Video protegido (DRM) no soportado en este dispositivo."
+    PlaybackException.ERROR_CODE_TIMEOUT -> "Se agotó el tiempo de carga del video. Inténtalo de nuevo."
+    PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> "Te perdiste el inicio de la transmisión en vivo."
+    else -> "No se pudo reproducir el video. Inténtalo de nuevo."
+}
+
+/** Lógica de la app oficial: descartar la posición si queda a <1s (videos cortos) o <10s del final. */
+private fun shouldKeepPosition(positionMs: Long, durationMs: Long): Boolean {
+    if (positionMs <= 0 || durationMs <= 0) return false
+    val threshold = if (durationMs < 600_000L) 1_000L else 10_000L
+    return durationMs - positionMs >= threshold
+}
+
+private fun savePosition(prefs: SharedPreferences, player: Player, videoId: String) {
+    val pos = player.currentPosition
+    val dur = player.duration
+    val editor = prefs.edit()
+    if (shouldKeepPosition(pos, dur)) {
+        editor.putLong("pos_$videoId", pos)
+    } else {
+        editor.remove("pos_$videoId")
+        // Posición descartada (vídeo terminado o casi terminado): marcarlo como visto.
+        // Ojo: al iniciar aún no hay duración (pos=0), por eso el guardado.
+        if (pos > 0 && dur > 0) editor.putBoolean("watched_$videoId", true)
+    }
+    editor.apply()
 }
 
 private fun formatTime(ms: Long): String {

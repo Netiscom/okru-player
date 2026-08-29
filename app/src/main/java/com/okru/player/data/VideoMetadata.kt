@@ -3,6 +3,21 @@ package com.okru.player.data
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+data class SearchResult(
+    val id: String,
+    val title: String,
+    val durationMs: Long,
+    val thumbnail: String? = null
+)
+
+/** Canal de OK.ru encontrado en la búsqueda (los vídeos suelen agruparse en canales). */
+data class SearchChannel(
+    val id: String,
+    val title: String,
+    val image: String? = null,
+    val totalMovies: Int = 0
+)
+
 @Serializable
 data class VideoEntry(
     @SerialName("name") val name: String = "",
@@ -47,6 +62,23 @@ data class VideoMetadata(
     // Desktop embed gives direct MP4 URLs; the mobile fallback serves an HLS playlist
     val isHls: Boolean
         get() = videos.isEmpty() && mobileRedirectUrl != null
+
+    // URL HLS preferida: un solo manifest con todos los bitrates, que permite a ExoPlayer
+    // adaptar la calidad automáticamente (patrón de la app oficial de OK Video).
+    val hlsUrl: String?
+        get() = hlsManifestUrl ?: ondemandHls ?: mobileRedirectUrl
+
+    // Opción "Auto": HLS adaptativo si está disponible; si no, el mejor MP4 directo.
+    val autoUrl: String?
+        get() = hlsUrl ?: bestVideoUrl
+
+    val autoIsHls: Boolean
+        get() = hlsUrl != null
+
+    // Duración en milisegundos, si la conocemos (se usa para descartar posiciones
+    // cercanas al final al reanudar).
+    val durationMs: Long?
+        get() = movie?.duration?.toLong()?.times(1000)
 
     val qualityLabels: List<Pair<String, String>>
         get() = videos.map { video ->
