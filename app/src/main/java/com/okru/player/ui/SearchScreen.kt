@@ -1,6 +1,7 @@
 package com.okru.player.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -53,10 +54,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.okru.player.data.FavoriteChannel
+import com.okru.player.data.FavoriteVideo
 import com.okru.player.data.OkRuExtractor
 import com.okru.player.data.SearchChannel
 import com.okru.player.data.SearchResult
 import kotlinx.coroutines.launch
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private sealed interface KeyCap {
     data class Ch(val ch: String) : KeyCap
@@ -81,8 +87,38 @@ private val CYRILLIC_ROWS: List<List<KeyCap>> = listOf(
     listOf(KeyCap.Backspace, KeyCap.Space, KeyCap.Toggle)
 )
 
-enum class Mode { VIDEOS, CANALES }
+enum class Mode { VIDEOS, CANALES, FAVORITOS }
 enum class Zone { KEYBOARD, MODE, SEARCH, CONTENT }
+
+private val MODE_ORDER = listOf(Mode.VIDEOS, Mode.CANALES, Mode.FAVORITOS)
+
+private val favJson = Json { ignoreUnknownKeys = true }
+
+private fun loadFavorites(prefs: SharedPreferences): List<FavoriteChannel> {
+    val raw = prefs.getString("fav_channels", null) ?: return emptyList()
+    return try {
+        favJson.decodeFromString<List<FavoriteChannel>>(raw)
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveFavorites(prefs: SharedPreferences, list: List<FavoriteChannel>) {
+    prefs.edit().putString("fav_channels", favJson.encodeToString(list)).apply()
+}
+
+private fun loadFavVideos(prefs: SharedPreferences): List<FavoriteVideo> {
+    val raw = prefs.getString("fav_videos", null) ?: return emptyList()
+    return try {
+        favJson.decodeFromString<List<FavoriteVideo>>(raw)
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveFavVideos(prefs: SharedPreferences, list: List<FavoriteVideo>) {
+    prefs.edit().putString("fav_videos", favJson.encodeToString(list)).apply()
+}
 
 /** Estado de visionado de un vídeo, según las prefs del reproductor. */
 private enum class VideoStatus { NONE, WATCHING, WATCHED }
@@ -97,6 +133,8 @@ class SearchScreenState {
     val useCyrillic = mutableStateOf(false)
     val videos = mutableStateOf<List<SearchResult>>(emptyList())
     val channels = mutableStateOf<List<SearchChannel>>(emptyList())
+    val favorites = mutableStateOf<List<FavoriteChannel>>(emptyList())
+    val favVideos = mutableStateOf<List<FavoriteVideo>>(emptyList())
     val mode = mutableStateOf(Mode.VIDEOS)
     val isSearching = mutableStateOf(false)
     val error = mutableStateOf<String?>(null)
@@ -104,6 +142,7 @@ class SearchScreenState {
     val keyRow = mutableIntStateOf(0)
     val keyCol = mutableIntStateOf(0)
     val contentIndex = mutableIntStateOf(0)
+    val favButtonFocused = mutableStateOf(false)
 }
 
 @Composable
@@ -134,6 +173,8 @@ fun SearchScreen(
     var useCyrillic by state.useCyrillic
     var videos by state.videos
     var channels by state.channels
+    var favorites by state.favorites
+    var favVideos by state.favVideos
     var mode by state.mode
     var isSearching by state.isSearching
     var error by state.error
@@ -141,13 +182,39 @@ fun SearchScreen(
     var keyRow by state.keyRow
     var keyCol by state.keyCol
     var contentIndex by state.contentIndex
+    var favButtonFocused by state.favButtonFocused
 
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
     val rows = if (useCyrillic) CYRILLIC_ROWS else LATIN_ROWS
 
-    val contentCount = if (mode == Mode.VIDEOS) videos.size else channels.size
+    val contentCount = when (mode) {
+        Mode.VIDEOS -> videos.size
+        Mode.CANALES -> channels.size
+        Mode.FAVORITOS -> favVideos.size + favorites.size
+    }
+
+    // En FAVORITOS, la lista combina vídeos (primero) y canales (después);
+    // `favSlot` mapea el índice de navegación a su posición interna.
+    fun favSlot(nav: Int): Pair<Boolean, Int> =
+        if (nav < favVideos.size) true to nav else false to (nav - favVideos.size)
+
+    fun toggleFavorite(c: FavoriteChannel) {
+        val list = favorites.toMutableList()
+        val idx = list.indexOfFirst { it.id == c.id }
+        if (idx >= 0) list.removeAt(idx) else list.add(c)
+        favorites = list
+        saveFavorites(prefs, list)
+    }
+
+    fun toggleFavVideo(v: FavoriteVideo) {
+        val list = favVideos.toMutableList()
+        val idx = list.indexOfFirst { it.id == v.id }
+        if (idx >= 0) list.removeAt(idx) else list.add(v)
+        favVideos = list
+        saveFavVideos(prefs, list)
+    }
 
     fun activateKey(key: KeyCap) {
         when (key) {
@@ -187,24 +254,29 @@ fun SearchScreen(
         }
     }
 
+    fun openChannelVideos(channelId: String) {
+        coroutineScope.launch {
+            isSearching = true
+            error = null
+            try {
+                val vids = extractor.getChannelVideos(channelId)
+                videos = vids
+                mode = Mode.VIDEOS
+                contentIndex = 0
+                zone = Zone.CONTENT
+            } catch (e: Exception) {
+                error = e.message ?: "Error al abrir el canal"
+            } finally {
+                isSearching = false
+            }
+        }
+    }
+
     fun openItem(item: Any) {
         when (item) {
             is SearchResult -> onOpenResult(item)
-            is SearchChannel -> coroutineScope.launch {
-                isSearching = true
-                error = null
-                try {
-                    val vids = extractor.getChannelVideos(item.id)
-                    videos = vids
-                    mode = Mode.VIDEOS
-                    contentIndex = 0
-                    zone = Zone.CONTENT
-                } catch (e: Exception) {
-                    error = e.message ?: "Error al abrir el canal"
-                } finally {
-                    isSearching = false
-                }
-            }
+            is SearchChannel -> openChannelVideos(item.id)
+            is FavoriteChannel -> openChannelVideos(item.id)
         }
     }
 
@@ -231,8 +303,20 @@ fun SearchScreen(
                 else -> return false
             }
             Zone.MODE -> when (key) {
-                Key.DirectionLeft -> { mode = Mode.VIDEOS; contentIndex = 0; return true }
-                Key.DirectionRight -> { mode = Mode.CANALES; contentIndex = 0; return true }
+                Key.DirectionLeft -> {
+                    val i = (MODE_ORDER.indexOf(mode) - 1 + MODE_ORDER.size) % MODE_ORDER.size
+                    mode = MODE_ORDER[i]
+                    contentIndex = 0
+                    favButtonFocused = false
+                    return true
+                }
+                Key.DirectionRight -> {
+                    val i = (MODE_ORDER.indexOf(mode) + 1) % MODE_ORDER.size
+                    mode = MODE_ORDER[i]
+                    contentIndex = 0
+                    favButtonFocused = false
+                    return true
+                }
                 Key.DirectionUp -> {
                     zone = Zone.KEYBOARD
                     keyRow = rows.size - 1
@@ -265,22 +349,62 @@ fun SearchScreen(
             }
             Zone.CONTENT -> when (key) {
                 Key.DirectionLeft -> {
-                    zone = Zone.KEYBOARD
-                    keyRow = rows.size - 1
-                    keyCol = keyCol.coerceIn(0, rows[keyRow].size - 1); return true
+                    if (favButtonFocused) {
+                        favButtonFocused = false
+                    } else {
+                        zone = Zone.KEYBOARD
+                        keyRow = rows.size - 1
+                        keyCol = keyCol.coerceIn(0, rows[keyRow].size - 1)
+                    }
+                    return true
                 }
-                Key.DirectionUp -> { if (contentIndex > 0) contentIndex--; return true }
+                Key.DirectionRight -> {
+                    if (contentCount > 0) favButtonFocused = true
+                    return true
+                }
+                Key.DirectionUp -> {
+                    favButtonFocused = false
+                    if (contentIndex > 0) contentIndex--
+                    return true
+                }
                 Key.DirectionDown -> {
+                    favButtonFocused = false
                     if (contentIndex < contentCount - 1) contentIndex++
                     return true
                 }
                 Key.DirectionCenter, Key.Enter -> {
-                    val item = if (mode == Mode.VIDEOS) videos.getOrNull(contentIndex)
-                    else channels.getOrNull(contentIndex)
-                    item?.let { openItem(it) }
+                    if (favButtonFocused) {
+                        when (mode) {
+                            Mode.VIDEOS -> videos.getOrNull(contentIndex)?.let {
+                                toggleFavVideo(FavoriteVideo(it.id, it.title, it.thumbnail, it.durationMs))
+                            }
+                            Mode.CANALES -> channels.getOrNull(contentIndex)?.let {
+                                toggleFavorite(FavoriteChannel(it.id, it.title, it.image, it.totalMovies))
+                            }
+                            Mode.FAVORITOS -> {
+                                val (isVideo, i) = favSlot(contentIndex)
+                                if (isVideo) favVideos.getOrNull(i)?.let { toggleFavVideo(it) }
+                                else favorites.getOrNull(i)?.let { toggleFavorite(it) }
+                            }
+                        }
+                    } else {
+                        when (mode) {
+                            Mode.VIDEOS -> videos.getOrNull(contentIndex)?.let { onOpenResult(it) }
+                            Mode.CANALES -> channels.getOrNull(contentIndex)?.let { openItem(it) }
+                            Mode.FAVORITOS -> {
+                                val (isVideo, i) = favSlot(contentIndex)
+                                if (isVideo) {
+                                    favVideos.getOrNull(i)?.let {
+                                        onOpenResult(SearchResult(it.id, it.title, it.durationMs, it.thumbnail))
+                                    }
+                                } else {
+                                    favorites.getOrNull(i)?.let { openItem(it) }
+                                }
+                            }
+                        }
+                    }
                     return true
                 }
-                Key.DirectionRight -> return true
                 else -> return false
             }
         }
@@ -288,6 +412,8 @@ fun SearchScreen(
 
     LaunchedEffect(Unit) {
         try { focusRequester.requestFocus() } catch (_: Exception) {}
+        favorites = loadFavorites(prefs)
+        favVideos = loadFavVideos(prefs)
     }
 
     LaunchedEffect(contentIndex) {
@@ -359,8 +485,8 @@ fun SearchScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Conmutador VÍDEOS / CANALES
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Conmutador VÍDEOS / CANALES / FAVORITOS
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ModeButton(
                         label = "VÍDEOS",
                         selected = mode == Mode.VIDEOS,
@@ -370,6 +496,11 @@ fun SearchScreen(
                         label = "CANALES",
                         selected = mode == Mode.CANALES,
                         focused = zone == Zone.MODE && mode == Mode.CANALES
+                    )
+                    ModeButton(
+                        label = "★ FAVORITOS",
+                        selected = mode == Mode.FAVORITOS,
+                        focused = zone == Zone.MODE && mode == Mode.FAVORITOS
                     )
                 }
 
@@ -416,6 +547,12 @@ fun SearchScreen(
                 val header = when (mode) {
                     Mode.VIDEOS -> if (videos.isEmpty()) "VÍDEOS" else "VÍDEOS · ${videos.size}"
                     Mode.CANALES -> if (channels.isEmpty()) "CANALES" else "CANALES · ${channels.size}"
+                    Mode.FAVORITOS -> when {
+                        favVideos.isEmpty() && favorites.isEmpty() -> "★ FAVORITOS"
+                        favVideos.isEmpty() -> "★ FAVORITOS · ${favorites.size} canales"
+                        favorites.isEmpty() -> "★ FAVORITOS · ${favVideos.size} vídeos"
+                        else -> "★ FAVORITOS · ${favVideos.size} vídeos · ${favorites.size} canales"
+                    }
                 }
                 Text(
                     text = header,
@@ -452,9 +589,14 @@ fun SearchScreen(
                         )
                     }
                     contentCount == 0 -> {
+                        val hint = when (mode) {
+                            Mode.VIDEOS -> "Escribe un título y pulsa BUSCAR."
+                            Mode.CANALES -> "No hay canales para esta búsqueda."
+                            Mode.FAVORITOS ->
+                                "Aún no tienes favoritos. Marca vídeos o canales con → + Select en la ★."
+                        }
                         Text(
-                            text = if (mode == Mode.VIDEOS)
-                                "Escribe un título y pulsa BUSCAR." else "No hay canales para esta búsqueda.",
+                            text = hint,
                             color = Color(0xFF555555),
                             fontSize = 15.sp,
                             modifier = Modifier.padding(top = 40.dp)
@@ -473,17 +615,49 @@ fun SearchScreen(
                                         result = video,
                                         status = status,
                                         resumeMs = resumeMs,
+                                        favorite = favVideos.any { it.id == video.id },
+                                        favFocused = zone == Zone.CONTENT && index == contentIndex && favButtonFocused,
                                         focused = zone == Zone.CONTENT && index == contentIndex,
                                         extractor = extractor
                                     )
                                 }
-                            } else {
+                            } else if (mode == Mode.CANALES) {
                                 items(channels.size) { index ->
+                                    val channel = channels[index]
                                     ChannelRowCard(
-                                        channel = channels[index],
+                                        channel = channel,
                                         focused = zone == Zone.CONTENT && index == contentIndex,
+                                        favorite = favorites.any { it.id == channel.id },
+                                        favFocused = zone == Zone.CONTENT && index == contentIndex && favButtonFocused,
                                         extractor = extractor
                                     )
+                                }
+                            } else {
+                                // FAVORITOS: vídeos primero, luego canales (índice compartido)
+                                items(contentCount) { index ->
+                                    val (isVideo, i) = favSlot(index)
+                                    if (isVideo) {
+                                        val fav = favVideos[i]
+                                        val (status, resumeMs) = videoStatus(fav.id)
+                                        ResultCard(
+                                            result = SearchResult(fav.id, fav.title, fav.durationMs, fav.thumbnail),
+                                            status = status,
+                                            resumeMs = resumeMs,
+                                            favorite = true,
+                                            favFocused = zone == Zone.CONTENT && index == contentIndex && favButtonFocused,
+                                            focused = zone == Zone.CONTENT && index == contentIndex,
+                                            extractor = extractor
+                                        )
+                                    } else {
+                                        val fav = favorites[i]
+                                        ChannelRowCard(
+                                            channel = SearchChannel(fav.id, fav.title, fav.image, fav.totalMovies),
+                                            focused = zone == Zone.CONTENT && index == contentIndex,
+                                            favorite = true,
+                                            favFocused = zone == Zone.CONTENT && index == contentIndex && favButtonFocused,
+                                            extractor = extractor
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -498,7 +672,7 @@ fun SearchScreen(
                 .padding(24.dp)
         ) {
             Text(
-                text = "D-pad: mover • ←→ teclado/resultados • Select: elegir • Back: salir",
+                text = "←→ teclado/lista • →★ favorito • Select: abrir/marcar • Back: salir",
                 color = Color(0xFF555555),
                 fontSize = 12.sp
             )
@@ -570,6 +744,8 @@ private fun ResultCard(
     result: SearchResult,
     status: VideoStatus,
     resumeMs: Long,
+    favorite: Boolean,
+    favFocused: Boolean,
     focused: Boolean,
     extractor: OkRuExtractor
 ) {
@@ -620,7 +796,7 @@ private fun ResultCard(
             }
         }
         Spacer(modifier = Modifier.width(14.dp))
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = result.title,
                 color = if (focused) Color.White else if (status == VideoStatus.WATCHED) Color(0xFF999999) else Color(0xFFDDDDDD),
@@ -646,12 +822,37 @@ private fun ResultCard(
                 }
             }
         }
+        Spacer(modifier = Modifier.width(10.dp))
+        // Botón de favorito (★): enfócalo con → y pulsa Select
+        Box(
+            modifier = Modifier
+                .size(width = 48.dp, height = 48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (favFocused) FAV_STAR_COLOR else Color(0xFF1C1C1C))
+                .border(
+                    2.dp,
+                    if (favFocused) FAV_STAR_COLOR else if (favorite) FAV_STAR_COLOR.copy(alpha = 0.6f) else Color(0xFF3A3A3A),
+                    RoundedCornerShape(8.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (favorite) "★" else "☆",
+                color = if (favFocused) Color.Black else if (favorite) FAV_STAR_COLOR else Color(0xFF666666),
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
+
+private val FAV_STAR_COLOR = Color(0xFFFFB300)
 
 @Composable
 private fun ChannelRowCard(
     channel: SearchChannel,
+    favorite: Boolean,
+    favFocused: Boolean,
     focused: Boolean,
     extractor: OkRuExtractor
 ) {
@@ -673,7 +874,7 @@ private fun ChannelRowCard(
             modifier = Modifier.size(width = 168.dp, height = 94.dp)
         )
         Spacer(modifier = Modifier.width(14.dp))
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = channel.title,
                 color = if (focused) Color.White else Color(0xFFDDDDDD),
@@ -689,6 +890,27 @@ private fun ChannelRowCard(
                     fontSize = 12.sp
                 )
             }
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        // Botón de favorito (★): enfócalo con → y pulsa Select
+        Box(
+            modifier = Modifier
+                .size(width = 48.dp, height = 48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (favFocused) FAV_STAR_COLOR else Color(0xFF1C1C1C))
+                .border(
+                    2.dp,
+                    if (favFocused) FAV_STAR_COLOR else if (favorite) FAV_STAR_COLOR.copy(alpha = 0.6f) else Color(0xFF3A3A3A),
+                    RoundedCornerShape(8.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (favorite) "★" else "☆",
+                color = if (favFocused) Color.Black else if (favorite) FAV_STAR_COLOR else Color(0xFF666666),
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

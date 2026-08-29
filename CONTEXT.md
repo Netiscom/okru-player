@@ -94,6 +94,12 @@ OkRuPlayer/app/src/main/java/com/okru/player/
 - `logo ok.png` → app icon (copied to `res/mipmap-hdpi/ic_launcher.png`)
 - Manifest uses `@mipmap/ic_launcher` (adaptive icon XML removed)
 
+## Favoritos (vídeos y canales ★, 2026-08-29)
+- Tercer modo en el conmutador: **VÍDEOS | CANALES | ★ FAVORITOS**.
+- Tanto en VÍDEOS como en CANALES, cada tarjeta tiene un botón **★** a la derecha: `→` lo enfoca, `Select` lo marca/desmarca.
+- Se guardan en SharedPreferences `okru_player`: `fav_channels` (JSON de `FavoriteChannel`: id, title, image, totalMovies) y `fav_videos` (JSON de `FavoriteVideo`: id, title, thumbnail, durationMs).
+- El modo FAVORITOS lista **vídeos primero y canales después** (índice compartido `favSlot`); `Select` sobre un vídeo abre Detail/Player, sobre un canal abre sus vídeos, y con la ★ enfocada lo desmarca.
+
 ## Vídeos vistos / en curso (2026-08-29)
 - El reproductor guarda en SharedPreferences (`okru_player`): `pos_<id>` (posición, ya existente) y ahora también `watched_<id> = true` al terminar el vídeo (STATE_ENDED) o al descartar la posición por estar casi al final (`savePosition`).
 - En la búsqueda, las tarjetas de vídeo se colorean según el estado:

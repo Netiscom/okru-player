@@ -18,6 +18,24 @@ data class SearchChannel(
     val totalMovies: Int = 0
 )
 
+/** Canal guardado por el usuario en la lista de favoritos (persistido en SharedPreferences). */
+@Serializable
+data class FavoriteChannel(
+    val id: String,
+    val title: String,
+    val image: String? = null,
+    val totalMovies: Int = 0
+)
+
+/** Vídeo guardado por el usuario en la lista de favoritos (persistido en SharedPreferences). */
+@Serializable
+data class FavoriteVideo(
+    val id: String,
+    val title: String,
+    val thumbnail: String? = null,
+    val durationMs: Long = 0
+)
+
 @Serializable
 data class VideoEntry(
     @SerialName("name") val name: String = "",
